@@ -1,0 +1,11 @@
+{
+  "name": "lob-sim",
+  "version": "1.0.0",
+  "description": "Real-Time Limit Order Book & Agent-Based Market Microstructure Simulator",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/orderBook.test.js"
+  },
+  "license": "MIT"
+}

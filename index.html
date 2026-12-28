@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LOB-SIM — Limit Order Book &amp; Microstructure Terminal</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230B0B0B'/%3E%3Crect x='2' y='3' width='5' height='2' fill='%23EF5350'/%3E%3Crect x='2' y='6' width='8' height='2' fill='%23EF5350'/%3E%3Crect x='2' y='9' width='10' height='2' fill='%2326A69A'/%3E%3Crect x='2' y='12' width='6' height='2' fill='%2326A69A'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="terminal-shell">
+    <!-- Top Compact Status & Control Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="symbol-code">APEX-USD</span>
+        <span class="symbol-sub">LOB-SIM</span>
+      </div>
+
+      <div class="topbar-price">
+        <span id="hdr-mid" class="mono num-primary">100.00</span>
+        <span id="hdr-chg" class="mono num-chg flat">+0.00%</span>
+      </div>
+
+      <div class="topbar-metrics">
+        <div class="metric-item">
+          <span class="metric-label">SPREAD</span>
+          <span id="hdr-spread" class="mono metric-val">0.0 bps</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">OBI-5</span>
+          <span id="hdr-obi" class="mono metric-val">0.00</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">V_T</span>
+          <span id="hdr-vt" class="mono metric-val amber">100.00</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">R.VOL</span>
+          <span id="hdr-rvol" class="mono metric-val">0.00%</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">VOL</span>
+          <span id="hdr-vol" class="mono metric-val">0</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">KURT</span>
+          <span id="hdr-kurt" class="mono metric-val">0.00</span>
+        </div>
+        <div class="metric-item hide-compact">
+          <span class="metric-label">ORDERS</span>
+          <span id="hdr-orders" class="mono metric-val">0</span>
+        </div>
+        <div class="metric-item hide-compact">
+          <span class="metric-label">TICK</span>
+          <span id="hdr-tick" class="mono metric-val">0</span>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div id="speed-group" class="speed-group" role="group" aria-label="Simulation speed">
+          <button type="button" class="speed-btn" data-speed="0">PAUSE</button>
+          <button type="button" class="speed-btn active" data-speed="1">1X</button>
+          <button type="button" class="speed-btn" data-speed="2">2X</button>
+          <button type="button" class="speed-btn" data-speed="5">5X</button>
+          <button type="button" class="speed-btn" data-speed="10">10X</button>
+        </div>
+        <button type="button" id="btn-reset" class="btn-reset">RESET</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Tiling Workspace -->
+    <main class="workspace">
+      <!-- Column 1: Charts (OHLC + Depth / Return Distribution) -->
+      <section class="col-charts">
+        <article class="panel panel-ohlc">
+          <div class="panel-header">
+            <span class="panel-title">PRICE / OHLC</span>
+            <span id="ohlc-readout" class="mono panel-readout">O 0.00 H 0.00 L 0.00 C 0.00</span>
+            <div class="overlay-toggles" role="group" aria-label="Chart overlays">
+              <button type="button" class="toggle-btn active" data-overlay="ema">EMA</button>
+              <button type="button" class="toggle-btn active" data-overlay="fundamental">V_T</button>
+              <button type="button" class="toggle-btn active" data-overlay="volume">VOL</button>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="chart-canvas"></canvas>
+          </div>
+        </article>
+
+        <div class="charts-bottom">
+          <article class="panel panel-depth">
+            <div class="panel-header">
+              <span class="panel-title">DEPTH CURVE (L15)</span>
+              <span id="depth-readout" class="mono panel-readout">BID 0 / ASK 0</span>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="depth-canvas"></canvas>
+            </div>
+          </article>
+
+          <article class="panel panel-stats">
+            <div class="panel-header">
+              <span class="panel-title">LOG-RETURNS VS N(0,1)</span>
+              <span id="stats-readout" class="mono panel-readout">N 0 κ_ex 0.00</span>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="stats-canvas"></canvas>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Column 2: Order Book (Top 15 Ask / Bid) + Time & Sales -->
+      <section class="col-book">
+        <article class="panel panel-ob">
+          <div class="panel-header">
+            <span class="panel-title">ORDER BOOK</span>
+            <span id="ob-freeze-tag" class="freeze-tag" hidden>FREEZE</span>
+          </div>
+          <div class="ob-col-heads">
+            <span>PRICE</span>
+            <span class="r">SIZE</span>
+            <span class="r">TOTAL</span>
+          </div>
+          <div id="ob-asks" class="ob-side ob-asks" role="list" aria-label="Ask orders"></div>
+          <div class="ob-spread-row">
+            <span id="ob-mid-val" class="mono ob-mid-val">100.00</span>
+            <span id="ob-spread-val" class="mono ob-spread-val">SPRD 0.01 (1.0 bps)</span>
+          </div>
+          <div id="ob-bids" class="ob-side ob-bids" role="list" aria-label="Bid orders"></div>
+        </article>
+
+        <article class="panel panel-ts">
+          <div class="panel-header">
+            <span class="panel-title">TIME &amp; SALES</span>
+            <span class="panel-readout mono">RECENT</span>
+          </div>
+          <div class="ts-col-heads">
+            <span>PRICE</span>
+            <span class="r">QTY</span>
+            <span class="r">TIME</span>
+          </div>
+          <div id="ts-list" class="ts-list" role="list" aria-label="Recent executions"></div>
+        </article>
+      </section>
+
+      <!-- Column 3: Execution Ticket, Portfolio, Shocks, Parameters -->
+      <section class="col-side">
+        <!-- Manual Order Entry -->
+        <article class="panel panel-ticket">
+          <div class="panel-header">
+            <span class="panel-title">ORDER ENTRY</span>
+            <span id="ticket-status" class="mono panel-readout">READY</span>
+          </div>
+          <form id="order-form" class="ticket-body" novalidate>
+            <div class="seg-row">
+              <button type="button" class="seg-btn active" data-order-type="LIMIT">LIMIT</button>
+              <button type="button" class="seg-btn" data-order-type="MARKET">MARKET</button>
+            </div>
+            <div class="seg-row side-row">
+              <button type="button" class="side-btn buy active" data-order-side="BUY">BUY</button>
+              <button type="button" class="side-btn sell" data-order-side="SELL">SELL</button>
+            </div>
+            <div class="field-grid">
+              <label class="field-group" for="order-price">
+                <span class="field-label">PRICE (USD)</span>
+                <input id="order-price" class="num-input mono" type="number" step="0.01" min="0.01" value="100.00">
+              </label>
+              <label class="field-group" for="order-qty">
+                <span class="field-label">QUANTITY</span>
+                <input id="order-qty" class="num-input mono" type="number" step="1" min="1" value="50">
+              </label>
+            </div>
+            <div class="quick-qty-row">
+              <button type="button" class="qty-chip mono" data-qty="10">10</button>
+              <button type="button" class="qty-chip mono" data-qty="50">50</button>
+              <button type="button" class="qty-chip mono" data-qty="100">100</button>
+              <button type="button" class="qty-chip mono" data-qty="250">250</button>
+            </div>
+            <div class="ticket-actions">
+              <button type="submit" id="btn-submit-order" class="btn-submit buy">BUY LIMIT</button>
+              <button type="button" id="btn-cancel-all" class="btn-cancel">CANCEL ALL (<span id="open-orders-count" class="mono">0</span>)</button>
+            </div>
+          </form>
+        </article>
+
+        <!-- Portfolio & Execution Telemetry -->
+        <article class="panel panel-portfolio">
+          <div class="panel-header">
+            <span class="panel-title">PORTFOLIO</span>
+            <span id="ledger-invariant" class="mono invariant-ok">INV OK</span>
+          </div>
+          <div class="kpi-grid">
+            <div class="kpi-cell">
+              <span class="kpi-label">CASH</span>
+              <span id="pf-cash" class="mono kpi-val">$100,000.00</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">POSITION</span>
+              <span id="pf-pos" class="mono kpi-val">0</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">AVG ENTRY</span>
+              <span id="pf-entry" class="mono kpi-val">--</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">REALIZED PNL</span>
+              <span id="pf-rpnl" class="mono kpi-val">$0.00</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">UNREALIZED PNL</span>
+              <span id="pf-upnl" class="mono kpi-val">$0.00</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">AVG SLIPPAGE</span>
+              <span id="pf-slip" class="mono kpi-val">0.0 bps</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- One-Click Microstructure Shocks -->
+        <article class="panel panel-shocks">
+          <div class="panel-header">
+            <span class="panel-title">STRESS SHOCKS</span>
+            <span id="shock-state" class="mono panel-readout">NOMINAL</span>
+          </div>
+          <div class="shock-grid">
+            <button type="button" class="shock-btn" data-shock="WHALE_BUY">WHALE BUY</button>
+            <button type="button" class="shock-btn" data-shock="WHALE_SELL">WHALE SELL</button>
+            <button type="button" class="shock-btn" data-shock="FUNDAMENTAL_SHOCK_UP">V_T +8%</button>
+            <button type="button" class="shock-btn" data-shock="FUNDAMENTAL_SHOCK_DOWN">V_T -8%</button>
+            <button type="button" class="shock-btn" data-shock="LIQUIDITY_FREEZE">LIQ FREEZE</button>
+            <button type="button" class="shock-btn shock-critical" data-shock="FLASH_CRASH">FLASH CRASH</button>
+          </div>
+        </article>
+
+        <!-- Live Agent & Volatility Parameters -->
+        <article class="panel panel-params">
+          <div class="panel-header">
+            <span class="panel-title">AGENT MIX &amp; V_T</span>
+            <span class="mono panel-readout">LIVE</span>
+          </div>
+          <div class="sliders-body">
+            <div class="slider-row">
+              <div class="slider-meta">
+                <label for="slider-mm">MARKET MAKERS</label>
+                <span id="val-mm" class="mono slider-val">60%</span>
+              </div>
+              <input id="slider-mm" type="range" min="0" max="100" step="5" value="60">
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <label for="slider-fund">FUNDAMENTALISTS</label>
+                <span id="val-fund" class="mono slider-val">45%</span>
+              </div>
+              <input id="slider-fund" type="range" min="0" max="100" step="5" value="45">
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <label for="slider-trend">TREND FOLLOWERS</label>
+                <span id="val-trend" class="mono slider-val">35%</span>
+              </div>
+              <input id="slider-trend" type="range" min="0" max="100" step="5" value="35">
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <label for="slider-noise">NOISE TRADERS</label>
+                <span id="val-noise" class="mono slider-val">55%</span>
+              </div>
+              <input id="slider-noise" type="range" min="0" max="100" step="5" value="55">
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <label for="slider-vol">V_T VOLATILITY</label>
+                <span id="val-vol" class="mono slider-val">0.22%</span>
+              </div>
+              <input id="slider-vol" type="range" min="0.02" max="1.00" step="0.02" value="0.22">
+            </div>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>
