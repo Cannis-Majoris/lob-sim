@@ -4,7 +4,7 @@ Real-Time Limit Order Book & Agent-Based Market Microstructure Simulator (v2).
 
 Built as a zero-dependency, offline-ready institutional web terminal using native HTML5, CSS3, ES6 modules, and Canvas 2D. No frameworks, no bundlers, and no external CDN assets are required.
 
-**Live Demo (GitHub Pages):** [https://halifaabdourahmane93-wq.github.io/lob-sim/](https://halifaabdourahmane93-wq.github.io/lob-sim/)
+**Live Demo (GitHub Pages):** [https://cannis-majoris.github.io/lob-sim/](https://cannis-majoris.github.io/lob-sim/)
 
 ## Features
 
