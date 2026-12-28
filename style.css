@@ -11,7 +11,7 @@
   --bg-panel: #121212;
   --bg-surface: #1A1A1A;
   --border: #262626;
-  --grid-canvas: #1E1E1E;
+  --grid-canvas: #222222;
 
   --text-primary: #EAEAEA;
   --text-secondary: #8A8A8A;
@@ -326,7 +326,7 @@ body {
   flex: 1 1 auto;
   min-inline-size: 0;
   min-block-size: 0;
-  background: var(--bg-panel);
+  background: #0E0E0E;
 }
 
 .canvas-wrap canvas {

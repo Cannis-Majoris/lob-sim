@@ -3,8 +3,8 @@
  */
 
 const COLORS = {
-  bg: '#121212',
-  grid: '#1E1E1E',
+  bg: '#0E0E0E',
+  grid: '#222222',
   border: '#262626',
   text: '#EAEAEA',
   secondary: '#8A8A8A',
