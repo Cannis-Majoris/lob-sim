@@ -1,17 +1,38 @@
 /**
- * Four configurable agent populations driving emergent market microstructure:
- *   1. Market Makers (MM_0..MM_7)       — Avellaneda-Stoikov inventory-adjusted quoting
- *   2. Fundamentalists (FUND_0..FUND_7) — Value-anchoring traders observing noisy V_t
- *   3. Trend Followers (TREND_0..7)     — Dual-EMA momentum traders
- *   4. Noise Traders (NOISE_0..NOISE_7) — Poisson arrivals with mild flow persistence
+ * Five configurable agent populations driving emergent market microstructure:
+ *   1. Market Makers (MM_0..MM_7)         — Avellaneda-Stoikov inventory-adjusted quoting
+ *   2. Fundamentalists (FUND_0..FUND_7)   — Value-anchoring traders observing noisy V_t
+ *   3. Trend Followers (TREND_0..7)       — Dual-EMA momentum traders
+ *   4. Noise Traders (NOISE_0..NOISE_7)   — Poisson arrivals with mild flow persistence
+ *   5. Leveraged Traders (LEV_0..LEV_9)   — 3x-10x leveraged positions with forced liquidation cascades
  */
 
 import { TICK_SIZE, ticksToPrice, priceToTicks } from '../engine/orderBook.js';
 
 const AGENTS_PER_GROUP = 8;
+const LEVERAGED_COUNT = 10;
 const MAX_BOOK_ORDERS = 240;
 const MIN_PRICE = 5.0;
 const MAX_PRICE = 10000.0;
+const MAX_LIQUIDATION_PASSES = 6;
+
+export const LIQ_MARGIN_LOSS_FRACTION = 0.40;
+
+/**
+ * Compute automatic liquidation price for a leveraged position.
+ * Liquidation triggers once adverse price movement consumes 40% of initial margin
+ * (equivalent to a 60% maintenance-to-initial margin ratio).
+ *
+ * @param {number} entryPrice
+ * @param {number} leverage
+ * @param {'LONG'|'SHORT'} side
+ * @returns {number}
+ */
+export function computeLiquidationPrice(entryPrice, leverage, side) {
+  const safeLev = Math.max(1, Number(leverage) || 1);
+  const delta = LIQ_MARGIN_LOSS_FRACTION / safeLev;
+  return side === 'LONG' ? entryPrice * (1 - delta) : entryPrice * (1 + delta);
+}
 
 /**
  * Standard normal sample via Box-Muller transform.
@@ -60,6 +81,7 @@ export class AgentManager {
     this.fundamentalists = [];
     this.trendFollowers = [];
     this.noiseTraders = [];
+    this.leveragedTraders = [];
 
     // Relative population activity weights controlled by live UI sliders (0..100).
     this.weights = {
@@ -67,9 +89,12 @@ export class AgentManager {
       fundamentalists: 45,
       trendFollowers: 35,
       noiseTraders: 55,
+      leveragedTraders: 50,
     };
 
+    this.maxLeverage = 6;
     this.lastNoiseSign = 1;
+    this.lastTickLiquidationCount = 0;
   }
 
   /**
@@ -81,7 +106,9 @@ export class AgentManager {
     this.fundamentalists = [];
     this.trendFollowers = [];
     this.noiseTraders = [];
+    this.leveragedTraders = [];
     this.lastNoiseSign = 1;
+    this.lastTickLiquidationCount = 0;
 
     for (let i = 0; i < AGENTS_PER_GROUP; i += 1) {
       const mmId = `MM_${i}`;
@@ -133,6 +160,20 @@ export class AgentManager {
       });
       this.noiseTraders.push({
         id: noiseId,
+      });
+    }
+
+    for (let i = 0; i < LEVERAGED_COUNT; i += 1) {
+      const levId = `LEV_${i}`;
+      this.ledger.registerAccount(levId, {
+        role: 'LEVERAGED_TRADER',
+        initialCash: 250000,
+        initialInventory: 0,
+      });
+      this.leveragedTraders.push({
+        id: levId,
+        activePosition: null,
+        cooldownTicks: 0,
       });
     }
   }
@@ -187,6 +228,136 @@ export class AgentManager {
   }
 
   /**
+   * Set maximum leverage for leveraged traders (clamped to [3, 10]).
+   * @param {number} leverage
+   */
+  setMaxLeverage(leverage) {
+    if (!Number.isFinite(leverage)) return;
+    this.maxLeverage = Math.max(3, Math.min(10, Math.round(leverage)));
+  }
+
+  /**
+   * Count leveraged traders currently holding an open position.
+   * @returns {number}
+   */
+  getActiveLeveragedCount() {
+    let active = 0;
+    for (let i = 0; i < this.leveragedTraders.length; i += 1) {
+      if (this.leveragedTraders[i].activePosition) active += 1;
+    }
+    return active;
+  }
+
+  /**
+   * Open a leveraged position for a specific leveraged trader using a market order.
+   * Exposed as a clean helper for both simulation ticks and deterministic unit tests.
+   *
+   * @param {string} traderId
+   * @param {{ side: 'LONG'|'SHORT', qty: number, leverage: number, timestamp?: number, tick?: number }} params
+   */
+  openLeveragedPosition(traderId, { side, qty, leverage, timestamp = 0, tick = 0 }) {
+    const trader = this.leveragedTraders.find((t) => t.id === traderId);
+    if (!trader) {
+      throw new Error(`Unknown leveraged trader: ${traderId}`);
+    }
+    const orderSide = side === 'LONG' ? 'BUY' : 'SELL';
+    const safeLev = Math.max(3, Math.min(10, Number(leverage) || this.maxLeverage));
+    const res = this.book.submitMarketOrder({
+      agentId: trader.id,
+      side: orderSide,
+      qty: Math.max(1, Math.floor(qty)),
+      timestamp,
+    });
+
+    if (res.filledQty > 0 && res.avgFillPrice !== null) {
+      const liqPrice = computeLiquidationPrice(res.avgFillPrice, safeLev, side);
+      trader.activePosition = {
+        side,
+        qty: res.filledQty,
+        entryPrice: res.avgFillPrice,
+        leverage: safeLev,
+        liqPrice,
+        openedTick: tick,
+      };
+    }
+
+    return {
+      trades: res.trades,
+      position: trader.activePosition,
+    };
+  }
+
+  /**
+   * Check all active leveraged positions against current mid-price and inject
+   * forced liquidation market orders. Loops up to MAX_LIQUIDATION_PASSES so
+   * price impact from one liquidation can cascade into others immediately.
+   *
+   * @param {number} timestamp
+   * @param {number} [fallbackPrice]
+   * @returns {{ trades: object[], liquidationCount: number }}
+   */
+  checkLiquidations(timestamp = 0, fallbackPrice = null) {
+    const allTrades = [];
+    let liquidationCount = 0;
+
+    for (let pass = 0; pass < MAX_LIQUIDATION_PASSES; pass += 1) {
+      const mid = this.book.getMidPrice() ?? fallbackPrice;
+      if (mid === null || !Number.isFinite(mid) || mid <= 0) break;
+
+      let triggeredInPass = false;
+
+      for (let i = 0; i < this.leveragedTraders.length; i += 1) {
+        const trader = this.leveragedTraders[i];
+        const pos = trader.activePosition;
+        if (!pos || pos.qty <= 0) continue;
+
+        const breached = pos.side === 'LONG'
+          ? mid <= pos.liqPrice
+          : mid >= pos.liqPrice;
+
+        if (!breached) continue;
+
+        triggeredInPass = true;
+        this.book.cancelAgentOrders(trader.id);
+
+        const closeSide = pos.side === 'LONG' ? 'SELL' : 'BUY';
+        const res = this.book.submitMarketOrder({
+          agentId: trader.id,
+          side: closeSide,
+          qty: pos.qty,
+          timestamp,
+        });
+
+        for (let t = 0; t < res.trades.length; t += 1) {
+          const trade = res.trades[t];
+          trade.isLiquidation = true;
+          trade.liquidationSide = pos.side;
+          trade.liquidatedAgentId = trader.id;
+          allTrades.push(trade);
+        }
+
+        if (res.remainingQty > 0) {
+          pos.qty = res.remainingQty;
+          // Avoid infinite looping in the same pass if opposing book is empty.
+          if (res.filledQty === 0) {
+            triggeredInPass = false;
+          } else {
+            liquidationCount += 1;
+          }
+        } else {
+          trader.activePosition = null;
+          trader.cooldownTicks = 14 + Math.floor(Math.random() * 14);
+          liquidationCount += 1;
+        }
+      }
+
+      if (!triggeredInPass) break;
+    }
+
+    return { trades: allTrades, liquidationCount };
+  }
+
+  /**
    * Cancel all resting orders belonging to Market Makers (used during liquidity freeze).
    * @returns {number}
    */
@@ -228,8 +399,16 @@ export class AgentManager {
       panicBias,
     } = ctx;
 
+    this.lastTickLiquidationCount = 0;
     const mid = this.book.getMidPrice() ?? referencePrice;
     const sigma = Math.max(0.0008, Math.min(0.025, realizedVolTick));
+
+    // 0. Check leveraged positions breached by prior shocks or flash crash waves.
+    const preLiq = this.checkLiquidations(timestamp, mid);
+    if (preLiq.trades.length > 0) {
+      trades.push(...preLiq.trades);
+    }
+    this.lastTickLiquidationCount += preLiq.liquidationCount;
 
     // 1. Market Makers (Avellaneda-Stoikov quoting).
     if (!freezeActive && this.weights.marketMakers > 0) {
@@ -430,6 +609,66 @@ export class AgentManager {
           });
           if (r.trades.length > 0) trades.push(...r.trades);
         }
+      }
+    }
+
+    // 5. Leveraged Traders (3x-10x positions with automatic liquidation thresholds).
+    const postMid = this.book.getMidPrice() ?? mid;
+    const postLiq = this.checkLiquidations(timestamp, postMid);
+    if (postLiq.trades.length > 0) {
+      trades.push(...postLiq.trades);
+    }
+    this.lastTickLiquidationCount += postLiq.liquidationCount;
+
+    if (this.leveragedTraders.length > 0) {
+      const levProb = (this.weights.leveragedTraders / 100) * 0.08;
+      const emaSignal = emaSlow > 0 ? (emaFast - emaSlow) / emaSlow : 0;
+      const minLev = Math.max(3, this.maxLeverage - 2);
+      const levSpan = Math.max(1, this.maxLeverage - minLev + 1);
+      const curMid = this.book.getMidPrice() ?? postMid;
+
+      for (let i = 0; i < this.leveragedTraders.length; i += 1) {
+        const trader = this.leveragedTraders[i];
+        if (trader.cooldownTicks > 0) {
+          trader.cooldownTicks -= 1;
+          continue;
+        }
+
+        const pos = trader.activePosition;
+        if (pos) {
+          // Voluntary profit-taking or time-stop exit if position survived liquidation.
+          const age = tick - pos.openedTick;
+          const dir = pos.side === 'LONG' ? 1 : -1;
+          const relMove = pos.entryPrice > 0 ? dir * ((curMid - pos.entryPrice) / pos.entryPrice) : 0;
+          if (relMove > 0.55 / pos.leverage || age > 85) {
+            const closeSide = pos.side === 'LONG' ? 'SELL' : 'BUY';
+            const res = this.book.submitMarketOrder({
+              agentId: trader.id,
+              side: closeSide,
+              qty: pos.qty,
+              timestamp,
+            });
+            if (res.trades.length > 0) trades.push(...res.trades);
+            if (res.remainingQty === 0) {
+              trader.activePosition = null;
+              trader.cooldownTicks = 8 + Math.floor(Math.random() * 10);
+            } else {
+              pos.qty = res.remainingQty;
+            }
+          }
+          continue;
+        }
+
+        if (this.weights.leveragedTraders <= 0 || Math.random() > levProb) continue;
+
+        // Mild momentum bias so leveraged longs build during rallies and unwind sharply.
+        const longProb = emaSignal > 0.0004 ? 0.68 : emaSignal < -0.0004 ? 0.32 : 0.50;
+        const side = Math.random() < longProb ? 'LONG' : 'SHORT';
+        const leverage = minLev + Math.floor(Math.random() * levSpan);
+        const qty = Math.max(35, Math.min(150, Math.round(35 + (leverage / 10) * 95 + Math.random() * 25)));
+
+        const opened = this.openLeveragedPosition(trader.id, { side, qty, leverage, timestamp, tick });
+        if (opened.trades.length > 0) trades.push(...opened.trades);
       }
     }
 

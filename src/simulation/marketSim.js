@@ -7,8 +7,9 @@
  */
 
 import { OrderBook, priceToTicks, ticksToPrice } from '../engine/orderBook.js';
-import { Ledger, USER_AGENT_ID, USER_INITIAL_CASH } from '../engine/ledger.js';
+import { Ledger, USER_AGENT_ID, USER_INITIAL_CASH, BOT_AGENT_ID, BOT_INITIAL_CASH } from '../engine/ledger.js';
 import { AgentManager, randNormal } from '../agents/agentManager.js';
+import { CustomBotSandbox } from '../agents/customBot.js';
 
 export const SHOCK_WHALE_ID = 'SHOCK_WHALE';
 const INITIAL_PRICE = 100.0;
@@ -18,6 +19,9 @@ const TRADES_BUFFER_CAP = 120;
 const RETURNS_BUFFER_CAP = 500;
 const MARKERS_BUFFER_CAP = 40;
 const WARMUP_TICKS = 80;
+const HEATMAP_LEVELS = 22;
+const SHARPE_SCALE = Math.sqrt(25200);
+const BENCHMARK_BASE_CAPITAL = 100000;
 
 /**
  * Fixed-capacity circular buffer preventing unbounded memory growth.
@@ -88,6 +92,9 @@ export class MarketSimulation {
     this.emaFastAlpha = 2 / (9 + 1);
     this.emaSlowAlpha = 2 / (24 + 1);
 
+    // Sandboxed custom bot instance (preserves user code across resets).
+    this.customBot = new CustomBotSandbox();
+
     this.reset();
   }
 
@@ -103,10 +110,15 @@ export class MarketSimulation {
     this.logReturns.clear();
     this.shockMarkers.clear();
 
-    // Register user and shock counterparty accounts first.
+    // Register user, custom bot, and shock counterparty accounts first.
     this.ledger.registerAccount(USER_AGENT_ID, {
       role: 'USER',
       initialCash: USER_INITIAL_CASH,
+      initialInventory: 0,
+    });
+    this.ledger.registerAccount(BOT_AGENT_ID, {
+      role: 'CUSTOM_BOT',
+      initialCash: BOT_INITIAL_CASH,
       initialInventory: 0,
     });
     this.ledger.registerAccount(SHOCK_WHALE_ID, {
@@ -116,6 +128,10 @@ export class MarketSimulation {
     });
 
     this.agents.initializeAgents();
+    this.customBot.enabled = false;
+    this.customBot.ordersThisRun = 0;
+    this.customBot.blockedOrders = 0;
+    this.customBot.lastError = null;
 
     this.tickCount = 0;
     this.simTimeMs = Date.UTC(2026, 11, 28, 9, 30, 0);
@@ -128,11 +144,20 @@ export class MarketSimulation {
     this.cumulativeVolume = 0;
     this.candleIndex = 0;
 
+    // Liquidation telemetry.
+    this.liquidationCount = 0;
+    this.liquidationVolume = 0;
+    this.lastLiquidationTick = -1;
+    this.lastLiqMarkerCandle = -10;
+
     // Active shock timers.
     this.liquidityFreezeTicks = 0;
     this.flashCrashQueue = 0;
     this.panicTicks = 0;
     this.nextShockDir = -1;
+
+    // Benchmark tracker per population / trader group.
+    this.benchmarkGroups = this._createBenchmarkGroups();
 
     // Cache of last conservation check.
     this.lastConservation = this.ledger.verifyConservation();
@@ -147,6 +172,9 @@ export class MarketSimulation {
       this.step();
     }
     this.openPrice = this.getReferencePrice();
+    this.liquidationCount = 0;
+    this.liquidationVolume = 0;
+    this._resetAllBenchmarks();
   }
 
   /**
@@ -210,6 +238,27 @@ export class MarketSimulation {
       tickTrades.push(...agentTrades);
     }
 
+    // 4b. Track liquidations triggered inside this tick.
+    if (this.agents.lastTickLiquidationCount > 0) {
+      this.liquidationCount += this.agents.lastTickLiquidationCount;
+      this.lastLiquidationTick = this.tickCount;
+      const curBarIdx = this.candles.last()?.index ?? 1;
+      if (curBarIdx - this.lastLiqMarkerCandle >= 3) {
+        this.lastLiqMarkerCandle = curBarIdx;
+        this.shockMarkers.push({
+          candleIndex: curBarIdx,
+          label: 'LIQ',
+          type: 'LIQUIDATION',
+        });
+      }
+    }
+
+    // 4c. Execute Custom Bot sandbox if enabled.
+    const botTrades = this.customBot.executeTick(this);
+    if (botTrades.length > 0) {
+      tickTrades.push(...botTrades);
+    }
+
     // 5. Apply all trades to ledger and update Time & Sales / volume.
     this._processTrades(tickTrades);
 
@@ -232,6 +281,7 @@ export class MarketSimulation {
     }
 
     this._updateCandle(curMid, tickVolume);
+    this._updateBenchmarks(curMid);
 
     // Periodically verify strict conservation invariant.
     if (this.tickCount % 25 === 0) {
@@ -249,8 +299,32 @@ export class MarketSimulation {
       this.ledger.applyTrade(trade);
       this.lastPrice = trade.price;
       this.cumulativeVolume += trade.qty;
+      if (trade.isLiquidation) {
+        this.liquidationVolume += trade.qty;
+      }
       this.recentTrades.push(trade);
     }
+  }
+
+  /**
+   * Capture a compact depth snapshot for the Bookmap heatmap overlay.
+   */
+  _captureHeatmapSnapshot() {
+    const depth = this.book.getDepth(HEATMAP_LEVELS);
+    let maxQty = 0;
+    const bids = new Array(depth.bids.length);
+    for (let i = 0; i < depth.bids.length; i += 1) {
+      const lvl = depth.bids[i];
+      if (lvl.qty > maxQty) maxQty = lvl.qty;
+      bids[i] = [lvl.price, lvl.qty];
+    }
+    const asks = new Array(depth.asks.length);
+    for (let i = 0; i < depth.asks.length; i += 1) {
+      const lvl = depth.asks[i];
+      if (lvl.qty > maxQty) maxQty = lvl.qty;
+      asks[i] = [lvl.price, lvl.qty];
+    }
+    return { bids, asks, maxQty };
   }
 
   /**
@@ -271,6 +345,7 @@ export class MarketSimulation {
       fundamental: this.fundamentalValue,
       emaFast: this.emaFast,
       emaSlow: this.emaSlow,
+      heatmap: this._captureHeatmapSnapshot(),
     });
   }
 
@@ -291,6 +366,7 @@ export class MarketSimulation {
     bar.fundamental = this.fundamentalValue;
     bar.emaFast = this.emaFast;
     bar.emaSlow = this.emaSlow;
+    bar.heatmap = this._captureHeatmapSnapshot();
   }
 
   /**
@@ -478,6 +554,129 @@ export class MarketSimulation {
   }
 
   /**
+   * Create benchmark tracking descriptors for all 7 trading groups.
+   */
+  _createBenchmarkGroups() {
+    const defs = [
+      { id: BOT_AGENT_ID, label: 'CUSTOM BOT', ids: [BOT_AGENT_ID] },
+      { id: 'MARKET_MAKER', label: 'MKT MAKERS', ids: this.agents.marketMakers.map((a) => a.id) },
+      { id: 'FUNDAMENTALIST', label: 'FUNDAMENTAL', ids: this.agents.fundamentalists.map((a) => a.id) },
+      { id: 'TREND_FOLLOWER', label: 'TREND FOLLOW', ids: this.agents.trendFollowers.map((a) => a.id) },
+      { id: 'NOISE_TRADER', label: 'NOISE TRADE', ids: this.agents.noiseTraders.map((a) => a.id) },
+      { id: 'LEVERAGED_TRADER', label: 'LEVERAGED', ids: this.agents.leveragedTraders.map((a) => a.id) },
+      { id: USER_AGENT_ID, label: 'MANUAL USER', ids: [USER_AGENT_ID] },
+    ];
+    return defs.map((d) => ({
+      ...d,
+      baselinePnl: 0,
+      baselineTrades: 0,
+      prevNav: BENCHMARK_BASE_CAPITAL,
+      peakNav: BENCHMARK_BASE_CAPITAL,
+      maxDrawdownPct: 0,
+      n: 0,
+      mean: 0,
+      m2: 0,
+    }));
+  }
+
+  /**
+   * Re-baseline all benchmark groups cleanly without altering ledger balances.
+   */
+  _resetAllBenchmarks() {
+    const mark = this.getReferencePrice();
+    for (let i = 0; i < this.benchmarkGroups.length; i += 1) {
+      const g = this.benchmarkGroups[i];
+      const metrics = this.ledger.getGroupTradingMetrics(g.ids, mark);
+      g.baselinePnl = metrics.tradingPnl;
+      g.baselineTrades = metrics.tradeCount;
+      g.prevNav = BENCHMARK_BASE_CAPITAL;
+      g.peakNav = BENCHMARK_BASE_CAPITAL;
+      g.maxDrawdownPct = 0;
+      g.n = 0;
+      g.mean = 0;
+      g.m2 = 0;
+    }
+  }
+
+  /**
+   * Reset only the Custom Bot's comparative benchmark baseline and cancel its open orders.
+   * Preserves strict ledger conservation across the full system.
+   */
+  resetBotBenchmark() {
+    this.book.cancelAgentOrders(BOT_AGENT_ID);
+    const botGroup = this.benchmarkGroups.find((g) => g.id === BOT_AGENT_ID);
+    if (!botGroup) return;
+    const mark = this.getReferencePrice();
+    const metrics = this.ledger.getGroupTradingMetrics(botGroup.ids, mark);
+    botGroup.baselinePnl = metrics.tradingPnl;
+    botGroup.baselineTrades = metrics.tradeCount;
+    botGroup.prevNav = BENCHMARK_BASE_CAPITAL;
+    botGroup.peakNav = BENCHMARK_BASE_CAPITAL;
+    botGroup.maxDrawdownPct = 0;
+    botGroup.n = 0;
+    botGroup.mean = 0;
+    botGroup.m2 = 0;
+    this.customBot.ordersThisRun = 0;
+    this.customBot.blockedOrders = 0;
+  }
+
+  /**
+   * Update online Welford return statistics and max drawdown for each group.
+   * @param {number} markPrice
+   */
+  _updateBenchmarks(markPrice) {
+    for (let i = 0; i < this.benchmarkGroups.length; i += 1) {
+      const g = this.benchmarkGroups[i];
+      const metrics = this.ledger.getGroupTradingMetrics(g.ids, markPrice);
+      const pnl = metrics.tradingPnl - g.baselinePnl;
+      const scale = Math.max(1, g.ids.length);
+      const nav = Math.max(1000, BENCHMARK_BASE_CAPITAL + pnl / scale);
+      const ret = (nav - g.prevNav) / g.prevNav;
+      g.prevNav = nav;
+
+      if (nav > g.peakNav) g.peakNav = nav;
+      const dd = g.peakNav > 0 ? ((g.peakNav - nav) / g.peakNav) * 100 : 0;
+      if (dd > g.maxDrawdownPct) g.maxDrawdownPct = dd;
+
+      // Welford online mean/variance for annualized Sharpe calculation.
+      g.n += 1;
+      const delta = ret - g.mean;
+      g.mean += delta / g.n;
+      const delta2 = ret - g.mean;
+      g.m2 += delta * delta2;
+    }
+  }
+
+  /**
+   * Return comparative performance table rows across Custom Bot, populations, and user.
+   */
+  getPerformanceComparison() {
+    const mark = this.getReferencePrice();
+    return this.benchmarkGroups.map((g) => {
+      const metrics = this.ledger.getGroupTradingMetrics(g.ids, mark);
+      const pnl = metrics.tradingPnl - g.baselinePnl;
+      const trades = metrics.tradeCount - g.baselineTrades;
+      let sharpe = null;
+      if (g.n >= 10) {
+        const variance = g.m2 / (g.n - 1);
+        const std = Math.sqrt(Math.max(variance, 0));
+        if (std > 1e-9) {
+          sharpe = (g.mean / std) * SHARPE_SCALE;
+        }
+      }
+      return {
+        id: g.id,
+        label: g.label,
+        pnl,
+        sharpe,
+        maxDrawdownPct: g.maxDrawdownPct,
+        trades,
+        active: g.id === BOT_AGENT_ID ? this.customBot.enabled : true,
+      };
+    });
+  }
+
+  /**
    * Snapshot of user portfolio KPIs.
    */
   getUserSummary() {
@@ -498,7 +697,6 @@ export class MarketSimulation {
     const spreadBps = this.book.getSpreadBps() ?? 0;
     const obi = this.book.getOBI(5);
     const stats = this.getReturnStats();
-    // Annualized-style intraday scaled % readout (using sqrt(252*60) style scaling? Better: per-100-tick %)
     const realizedVolPct = stats.std * Math.sqrt(100) * 100;
     const changePct = this.openPrice > 0 ? ((midPrice - this.openPrice) / this.openPrice) * 100 : 0;
 
@@ -519,6 +717,10 @@ export class MarketSimulation {
       activeOrders: this.book.getTotalOrderCount(),
       freezeRemaining: this.liquidityFreezeTicks,
       flashCrashRemaining: this.flashCrashQueue,
+      liquidationCount: this.liquidationCount,
+      liquidationVolume: this.liquidationVolume,
+      leveragedActiveCount: this.agents.getActiveLeveragedCount(),
+      botEnabled: this.customBot.enabled,
       conservationOk: this.lastConservation.ok,
       cashDeltaCents: this.lastConservation.cashDeltaCents,
       inventoryDelta: this.lastConservation.inventoryDelta,

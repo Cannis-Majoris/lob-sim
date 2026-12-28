@@ -7,6 +7,8 @@
 
 export const USER_AGENT_ID = 'USER';
 export const USER_INITIAL_CASH = 100000;
+export const BOT_AGENT_ID = 'CUSTOM_BOT';
+export const BOT_INITIAL_CASH = 100000;
 
 export class Ledger {
   constructor() {
@@ -166,18 +168,20 @@ export class Ledger {
   }
 
   /**
-   * Validate whether the user can submit an order under a 2x equity collateral cap.
+   * Validate whether an account can submit an order under a 2x equity collateral cap.
    * Allows both long buys and short sells cleanly while bounding leverage.
    *
+   * @param {string} agentId
    * @param {'BUY'|'SELL'} side
    * @param {number} qty
    * @param {number} refPrice
+   * @param {number} [initialCapital]
    * @returns {{ ok: boolean, reason?: string }}
    */
-  canSubmitUserOrder(side, qty, refPrice) {
-    const account = this.accounts.get(USER_AGENT_ID);
+  canSubmitAccountOrder(agentId, side, qty, refPrice, initialCapital = USER_INITIAL_CASH) {
+    const account = this.accounts.get(agentId);
     if (!account) {
-      return { ok: false, reason: 'User account missing' };
+      return { ok: false, reason: `Account missing: ${agentId}` };
     }
     if (!Number.isFinite(qty) || Math.floor(qty) < 1) {
       return { ok: false, reason: 'Quantity must be >= 1' };
@@ -186,7 +190,7 @@ export class Ledger {
       return { ok: false, reason: 'Reference price unavailable' };
     }
 
-    const summary = this.getAccountSummary(USER_AGENT_ID, refPrice);
+    const summary = this.getAccountSummary(agentId, refPrice);
     if (summary.equity <= 0) {
       return { ok: false, reason: 'Insufficient equity' };
     }
@@ -194,12 +198,51 @@ export class Ledger {
     const signedQty = side === 'BUY' ? Math.floor(qty) : -Math.floor(qty);
     const projectedPos = account.inventory + signedQty;
     const projectedExposure = Math.abs(projectedPos * refPrice);
-    const maxExposure = Math.max(summary.equity * 2, USER_INITIAL_CASH);
+    const maxExposure = Math.max(summary.equity * 2, initialCapital);
 
     if (projectedExposure > maxExposure) {
       return { ok: false, reason: 'Exceeds 2x margin limit' };
     }
     return { ok: true };
+  }
+
+  /**
+   * Validate whether the user can submit an order under a 2x equity collateral cap.
+   *
+   * @param {'BUY'|'SELL'} side
+   * @param {number} qty
+   * @param {number} refPrice
+   * @returns {{ ok: boolean, reason?: string }}
+   */
+  canSubmitUserOrder(side, qty, refPrice) {
+    return this.canSubmitAccountOrder(USER_AGENT_ID, side, qty, refPrice, USER_INITIAL_CASH);
+  }
+
+  /**
+   * Aggregate pure trading PnL (excluding endowment inventory price drift),
+   * trade count, and traded volume across a list of account IDs.
+   *
+   * @param {string[]} agentIds
+   * @param {number} markPrice
+   * @returns {{ tradingPnl: number, tradeCount: number, volumeTraded: number }}
+   */
+  getGroupTradingMetrics(agentIds, markPrice) {
+    const safeMark = Number.isFinite(markPrice) && markPrice > 0 ? markPrice : 0;
+    let tradingPnl = 0;
+    let tradeCount = 0;
+    let volumeTraded = 0;
+
+    for (let i = 0; i < agentIds.length; i += 1) {
+      const account = this.accounts.get(agentIds[i]);
+      if (!account) continue;
+      const cashDelta = (account.cashCents - account.initialCashCents) / 100;
+      const invDelta = account.inventory - account.initialInventory;
+      tradingPnl += cashDelta + invDelta * safeMark;
+      tradeCount += account.tradeCount;
+      volumeTraded += account.volumeTraded;
+    }
+
+    return { tradingPnl, tradeCount, volumeTraded };
   }
 
   /**

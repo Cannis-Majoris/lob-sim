@@ -51,6 +51,15 @@ const controls = new ControlsUI(sim, {
     chartCanvas.setOverlay(name, enabled);
     chartCanvas.render(sim);
   },
+  onTabChange(tabName) {
+    if (tabName === 'analytics') {
+      requestAnimationFrame(() => {
+        depthCanvas.resize();
+        statsCanvas.resize();
+        renderAllCanvases();
+      });
+    }
+  },
 });
 
 function renderAllCanvases() {

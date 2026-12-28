@@ -46,6 +46,10 @@
           <span class="metric-label">KURT</span>
           <span id="hdr-kurt" class="mono metric-val">0.00</span>
         </div>
+        <div class="metric-item">
+          <span class="metric-label">LIQS</span>
+          <span id="hdr-liqs" class="mono metric-val">0</span>
+        </div>
         <div class="metric-item hide-compact">
           <span class="metric-label">ORDERS</span>
           <span id="hdr-orders" class="mono metric-val">0</span>
@@ -64,19 +68,21 @@
           <button type="button" class="speed-btn" data-speed="5">5X</button>
           <button type="button" class="speed-btn" data-speed="10">10X</button>
         </div>
+        <button type="button" id="btn-toggle-bot-tab" class="btn-bot-shortcut" title="Open Custom Bot Sandbox">BOT</button>
         <button type="button" id="btn-reset" class="btn-reset">RESET</button>
       </div>
     </header>
 
     <!-- Main 3-Column Tiling Workspace -->
     <main class="workspace">
-      <!-- Column 1: Charts (OHLC + Depth / Return Distribution) -->
+      <!-- Column 1: Charts (OHLC + Heatmap) + Bottom Tab Dock (Analytics / Custom Bot Sandbox) -->
       <section class="col-charts">
         <article class="panel panel-ohlc">
           <div class="panel-header">
             <span class="panel-title">PRICE / OHLC</span>
             <span id="ohlc-readout" class="mono panel-readout">O 0.00 H 0.00 L 0.00 C 0.00</span>
             <div class="overlay-toggles" role="group" aria-label="Chart overlays">
+              <button type="button" id="btn-toggle-heatmap" class="toggle-btn active" data-overlay="heatmap">HEATMAP ON</button>
               <button type="button" class="toggle-btn active" data-overlay="ema">EMA</button>
               <button type="button" class="toggle-btn active" data-overlay="fundamental">V_T</button>
               <button type="button" class="toggle-btn active" data-overlay="volume">VOL</button>
@@ -87,27 +93,71 @@
           </div>
         </article>
 
-        <div class="charts-bottom">
-          <article class="panel panel-depth">
-            <div class="panel-header">
-              <span class="panel-title">DEPTH CURVE (L15)</span>
-              <span id="depth-readout" class="mono panel-readout">BID 0 / ASK 0</span>
-            </div>
-            <div class="canvas-wrap">
-              <canvas id="depth-canvas"></canvas>
-            </div>
-          </article>
+        <section class="bottom-dock">
+          <div class="dock-tabbar" role="tablist" aria-label="Lower workspace panel">
+            <button type="button" class="dock-tab active" role="tab" aria-selected="true" data-dock-tab="analytics">DEPTH &amp; RETURNS</button>
+            <button type="button" class="dock-tab" role="tab" aria-selected="false" data-dock-tab="bot">CUSTOM BOT SANDBOX</button>
+            <span id="bot-tab-badge" class="mono dock-badge">STOPPED</span>
+          </div>
 
-          <article class="panel panel-stats">
-            <div class="panel-header">
-              <span class="panel-title">LOG-RETURNS VS N(0,1)</span>
-              <span id="stats-readout" class="mono panel-readout">N 0 κ_ex 0.00</span>
-            </div>
-            <div class="canvas-wrap">
-              <canvas id="stats-canvas"></canvas>
-            </div>
-          </article>
-        </div>
+          <div id="tab-analytics" class="charts-bottom" role="tabpanel">
+            <article class="panel panel-depth">
+              <div class="panel-header">
+                <span class="panel-title">DEPTH CURVE (L15)</span>
+                <span id="depth-readout" class="mono panel-readout">BID 0 / ASK 0</span>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="depth-canvas"></canvas>
+              </div>
+            </article>
+
+            <article class="panel panel-stats">
+              <div class="panel-header">
+                <span class="panel-title">LOG-RETURNS VS N(0,1)</span>
+                <span id="stats-readout" class="mono panel-readout">N 0 κ_ex 0.00</span>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="stats-canvas"></canvas>
+              </div>
+            </article>
+          </div>
+
+          <div id="tab-bot" class="bot-workspace" role="tabpanel" hidden>
+            <article class="panel panel-bot-editor">
+              <div class="bot-toolbar">
+                <select id="bot-template" class="bot-select mono" aria-label="Bot strategy template">
+                  <option value="meanReversion">Simple Mean Reversion</option>
+                  <option value="spreadScalper">Spread Scalper</option>
+                </select>
+                <button type="button" id="btn-bot-run" class="bot-btn run">RUN</button>
+                <button type="button" id="btn-bot-reset" class="bot-btn">RESET STATS</button>
+                <span id="bot-status" class="mono bot-status">READY (MAX 4 ORD/T)</span>
+              </div>
+              <textarea id="bot-code" class="bot-editor mono scroller" spellcheck="false" aria-label="Custom bot onTick strategy code"></textarea>
+            </article>
+
+            <article class="panel panel-bot-bench">
+              <div class="panel-header">
+                <span class="panel-title">BENCHMARK COMPARISON</span>
+                <span class="mono panel-readout">ANNUAL. SHARPE</span>
+              </div>
+              <div class="bench-table-wrap scroller">
+                <table class="bench-table">
+                  <thead>
+                    <tr>
+                      <th>GROUP</th>
+                      <th class="r">PNL</th>
+                      <th class="r">SHARPE</th>
+                      <th class="r">MAX DD</th>
+                      <th class="r">TRADES</th>
+                    </tr>
+                  </thead>
+                  <tbody id="bench-tbody"></tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+        </section>
       </section>
 
       <!-- Column 2: Order Book (Top 15 Ask / Bid) + Time & Sales -->
@@ -238,7 +288,7 @@
         <article class="panel panel-params">
           <div class="panel-header">
             <span class="panel-title">AGENT MIX &amp; V_T</span>
-            <span class="mono panel-readout">LIVE</span>
+            <span id="lev-active-readout" class="mono panel-readout">LEV 0/10</span>
           </div>
           <div class="sliders-body">
             <div class="slider-row">
@@ -268,6 +318,20 @@
                 <span id="val-noise" class="mono slider-val">55%</span>
               </div>
               <input id="slider-noise" type="range" min="0" max="100" step="5" value="55">
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <label for="slider-lev">LEVERAGED</label>
+                <span id="val-lev" class="mono slider-val">50%</span>
+              </div>
+              <input id="slider-lev" type="range" min="0" max="100" step="5" value="50">
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <label for="slider-maxlev">MAX LEVERAGE</label>
+                <span id="val-maxlev" class="mono slider-val">6X</span>
+              </div>
+              <input id="slider-maxlev" type="range" min="3" max="10" step="1" value="6">
             </div>
             <div class="slider-row">
               <div class="slider-meta">

@@ -48,6 +48,7 @@ export class ChartCanvas {
       ema: true,
       fundamental: true,
       volume: true,
+      heatmap: true,
     };
 
     this.hoverX = null;
@@ -171,6 +172,58 @@ export class ChartCanvas {
 
     const priceToY = (p) => padTop + ((maxP - p) / rangeP) * priceH;
     const indexToX = (localIdx) => padLeft + (localIdx + 0.5) * slotW;
+
+    // Bookmap-style historical liquidity heatmap (flat matte fills, zero blur/glow).
+    if (this.overlays.heatmap) {
+      let maxObserved = 0;
+      let sampleSum = 0;
+      let sampleCount = 0;
+      for (let i = startIdx; i < totalBars; i += 1) {
+        const hm = sim.candles.get(i).heatmap;
+        if (!hm || hm.maxQty <= 0) continue;
+        if (hm.maxQty > maxObserved) maxObserved = hm.maxQty;
+        sampleSum += hm.maxQty;
+        sampleCount += 1;
+      }
+      const avgMax = sampleCount > 0 ? sampleSum / sampleCount : 150;
+      const scaleQty = Math.max(120, Math.min(maxObserved, avgMax * 1.45));
+      const bandH = Math.max(2, Math.min(7, Math.ceil((0.025 / rangeP) * priceH)));
+      const halfBand = bandH * 0.5;
+      const cellW = Math.max(1, Math.ceil(slotW));
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padLeft, padTop, plotW, priceH);
+      ctx.clip();
+
+      for (let i = 0; i < count; i += 1) {
+        const hm = sim.candles.get(startIdx + i).heatmap;
+        if (!hm) continue;
+        const x = Math.floor(padLeft + i * slotW);
+
+        for (let b = 0; b < hm.bids.length; b += 1) {
+          const level = hm.bids[b];
+          const py = priceToY(level[0]);
+          if (py < padTop - bandH || py > priceBottom + bandH) continue;
+          const intensity = Math.sqrt(Math.min(1, level[1] / scaleQty));
+          const alpha = 0.04 + intensity * 0.36;
+          ctx.fillStyle = `rgba(38, 166, 154, ${alpha.toFixed(3)})`;
+          ctx.fillRect(x, Math.round(py - halfBand), cellW, bandH);
+        }
+
+        for (let a = 0; a < hm.asks.length; a += 1) {
+          const level = hm.asks[a];
+          const py = priceToY(level[0]);
+          if (py < padTop - bandH || py > priceBottom + bandH) continue;
+          const intensity = Math.sqrt(Math.min(1, level[1] / scaleQty));
+          const alpha = 0.04 + intensity * 0.36;
+          ctx.fillStyle = `rgba(239, 83, 80, ${alpha.toFixed(3)})`;
+          ctx.fillRect(x, Math.round(py - halfBand), cellW, bandH);
+        }
+      }
+
+      ctx.restore();
+    }
 
     // Horizontal & vertical gridlines.
     ctx.strokeStyle = COLORS.grid;
